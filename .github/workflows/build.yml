@@ -18,6 +18,7 @@ jobs:
       - name: Build Debug APK
         uses: gradle/gradle-build-action@v3
         with:
+          gradle-version: 8.5
           arguments: assembleDebug
       - name: Upload APK
         uses: actions/upload-artifact@v4
