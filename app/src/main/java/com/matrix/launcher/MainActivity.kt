@@ -1,6 +1,8 @@
 package com.matrix.launcher
 
 import android.app.ActivityManager
+import android.app.WallpaperManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -10,6 +12,8 @@ import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
+import android.provider.AlarmClock
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -25,6 +29,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -118,7 +123,7 @@ class MainActivity : ComponentActivity() {
 // ───────────────────────── Data ─────────────────────────
 
 data class AppEntry(val label: String, val pkg: String, val icon: Drawable)
-data class Hud(val bat: Int, val ram: Int, val disk: Int)
+data class Hud(val bat: Int, val ram: Int, val disk: Int, val charging: Boolean)
 
 enum class Skin(val label: String, val color: Color) {
     GREEN("green", Color(0xFF00FF41)),
@@ -145,6 +150,13 @@ fun launchApp(ctx: Context, pkg: String) {
     val i = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return
     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
     try { ctx.startActivity(i) } catch (_: Exception) {}
+}
+
+fun expandNotifications(ctx: Context) {
+    try {
+        val sb = ctx.getSystemService("statusbar") ?: return
+        sb.javaClass.getMethod("expandNotificationsPanel").invoke(sb)
+    } catch (_: Exception) {}
 }
 
 fun isSubseq(s: String, l: String): Boolean {
@@ -174,6 +186,7 @@ fun readHud(ctx: Context): Hud {
     val i = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     val lvl = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) ?: 0
     val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+    val status = i?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
     val bat = if (scale > 0) lvl * 100 / scale else 0
     val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
     val mi = ActivityManager.MemoryInfo()
@@ -182,7 +195,7 @@ fun readHud(ctx: Context): Hud {
     val st = StatFs(Environment.getDataDirectory().path)
     val total = st.blockCountLong
     val disk = if (total > 0) ((total - st.availableBlocksLong) * 100 / total).toInt() else 0
-    return Hud(bat, ram, disk)
+    return Hud(bat, ram, disk, status == BatteryManager.BATTERY_STATUS_CHARGING)
 }
 
 fun bar(p: Int, n: Int = 10): String {
@@ -247,7 +260,7 @@ fun runCommand(ctx: Context, raw: String, apps: List<AppEntry>, onSkin: (Skin) -
     val arg = if (parts.size > 1) parts[1].trim() else ""
     return try {
         when (cmd) {
-            "help" -> "help | calc <expr> | web <query> | call <number> | theme green/red/blue/amber | <app name>"
+            "help" -> "help | calc <expr> | web <query> | call <number> | theme green/red/blue/amber | wallpaper | <app name>"
             "calc" -> "= " + fmtNum(Calc(arg).parse())
             "web", "g" -> {
                 if (arg.isEmpty()) "usage: web <query>" else {
@@ -269,6 +282,22 @@ fun runCommand(ctx: Context, raw: String, apps: List<AppEntry>, onSkin: (Skin) -
                 val sk = Skin.values().firstOrNull { it.label == arg.lowercase() }
                 if (sk != null) { onSkin(sk); "theme: ${sk.label}" } else "themes: green red blue amber"
             }
+            "wallpaper", "wall" -> {
+                try {
+                    val i = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)
+                    i.putExtra(
+                        WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                        ComponentName(ctx, MatrixWallpaperService::class.java)
+                    )
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(i)
+                } catch (e: Exception) {
+                    val j = Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER)
+                    j.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(j)
+                }
+                "opening wallpaper picker..."
+            }
             else -> {
                 val m = fuzzy(apps, t).firstOrNull()
                 if (m != null) { launchApp(ctx, m.pkg); "launching ${m.label}" } else "command not found: $t"
@@ -287,16 +316,41 @@ fun LauncherRoot(signal: Int) {
     val prefs = remember { ctx.getSharedPreferences("matrix", Context.MODE_PRIVATE) }
     var skin by remember { mutableStateOf(Skin.from(prefs.getString("skin", "green") ?: "green")) }
     val apps = remember(signal) { loadApps(ctx) }
+    var pins by remember {
+        mutableStateOf<List<String>?>(prefs.getString("pins", null)?.split(",")?.filter { it.isNotEmpty() })
+    }
     var drawer by remember { mutableStateOf(false) }
     var booted by remember { mutableStateOf(false) }
+    var menuApp by remember { mutableStateOf<AppEntry?>(null) }
 
-    LaunchedEffect(signal) { drawer = false }
-    BackHandler(enabled = true) { drawer = false }
+    val pinned = remember(pins, apps) {
+        val p = pins
+        if (p == null) apps.take(8) else p.mapNotNull { pk -> apps.firstOrNull { it.pkg == pk } }
+    }
+
+    LaunchedEffect(signal) {
+        drawer = false
+        menuApp = null
+    }
+    BackHandler(enabled = true) {
+        if (menuApp != null) {
+            menuApp = null
+        } else {
+            drawer = false
+        }
+    }
 
     val setSkin: (Skin) -> Unit = {
         skin = it
         prefs.edit().putString("skin", it.label).apply()
     }
+    val togglePin: (String) -> Unit = { pkg ->
+        val base = pins ?: apps.take(8).map { it.pkg }
+        val np = if (pkg in base) base.filter { it != pkg } else (base + pkg).takeLast(8)
+        pins = np
+        prefs.edit().putString("pins", np.joinToString(",")).apply()
+    }
+    val openMenu: (AppEntry) -> Unit = { menuApp = it }
 
     Box(
         Modifier
@@ -306,7 +360,15 @@ fun LauncherRoot(signal: Int) {
                 var total = 0f
                 detectVerticalDragGestures(
                     onDragStart = { total = 0f },
-                    onDragEnd = { if (total < -160f) drawer = true },
+                    onDragEnd = {
+                        if (!drawer) {
+                            if (total < -160f) {
+                                drawer = true
+                            } else if (total > 160f) {
+                                expandNotifications(ctx)
+                            }
+                        }
+                    },
                     onVerticalDrag = { _, dy -> total += dy }
                 )
             }
@@ -317,13 +379,41 @@ fun LauncherRoot(signal: Int) {
                 Brush.verticalGradient(listOf(Color(0xCC000000), Color(0x55000000), Color(0xDD000000)))
             )
         )
-        HomeScreen(apps, skin, setSkin) { drawer = true }
+        HomeScreen(apps, pinned, skin, setSkin, openMenu) { drawer = true }
         AnimatedVisibility(
             visible = drawer,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut()
         ) {
-            Drawer(apps, skin) { drawer = false }
+            Drawer(apps, skin, openMenu) { drawer = false }
+        }
+        menuApp?.let { m ->
+            AppMenu(
+                app = m,
+                pinned = pinned.any { it.pkg == m.pkg },
+                color = skin.color,
+                onPin = {
+                    togglePin(m.pkg)
+                    menuApp = null
+                },
+                onInfo = {
+                    try {
+                        val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + m.pkg))
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        ctx.startActivity(i)
+                    } catch (_: Exception) {}
+                    menuApp = null
+                },
+                onUninstall = {
+                    try {
+                        val i = Intent(Intent.ACTION_DELETE, Uri.parse("package:" + m.pkg))
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        ctx.startActivity(i)
+                    } catch (_: Exception) {}
+                    menuApp = null
+                },
+                onDismiss = { menuApp = null }
+            )
         }
         if (!booted) BootOverlay(skin.color) { booted = true }
     }
@@ -331,7 +421,7 @@ fun LauncherRoot(signal: Int) {
 
 // ───────────────────────── Matrix Rain ─────────────────────────
 
-private val GLYPHS = "0123456789ABCDEFZﾊﾐﾋｰｳｼﾅﾓﾆｻﾜﾂｵﾘｱﾎﾃﾏｹﾒｴｶｷﾑﾕﾗｾﾈｽﾀﾇﾍ".map { it.toString() }
+val GLYPHS = "0123456789ABCDEFZﾊﾐﾋｰｳｼﾅﾓﾆｻﾜﾂｵﾘｱﾎﾃﾏｹﾒｴｶｷﾑﾕﾗｾﾈｽﾀﾇﾍ".map { it.toString() }
 
 class RainData {
     var cols = 0
@@ -425,7 +515,7 @@ fun MatrixRain(color: Color, modifier: Modifier = Modifier) {
 fun BootOverlay(color: Color, onDone: () -> Unit) {
     val lines = remember {
         listOf(
-            "> BOOTING MATRIX KERNEL v2.0",
+            "> BOOTING MATRIX KERNEL v3.0",
             "> LOADING NEURAL INTERFACE ..... OK",
             "> MOUNTING APP DATABASE ........ OK",
             "> BYPASSING SYSTEM FIREWALL .... OK",
@@ -513,7 +603,14 @@ fun rememberHud(): State<Hud> {
 // ───────────────────────── Home ─────────────────────────
 
 @Composable
-fun HomeScreen(apps: List<AppEntry>, skin: Skin, onSkin: (Skin) -> Unit, onOpenDrawer: () -> Unit) {
+fun HomeScreen(
+    apps: List<AppEntry>,
+    pinned: List<AppEntry>,
+    skin: Skin,
+    onSkin: (Skin) -> Unit,
+    onMenu: (AppEntry) -> Unit,
+    onOpenDrawer: () -> Unit
+) {
     val ctx = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val c = skin.color
@@ -524,14 +621,23 @@ fun HomeScreen(apps: List<AppEntry>, skin: Skin, onSkin: (Skin) -> Unit, onOpenD
     var out by remember { mutableStateOf("type 'help' for commands") }
     val matches = remember(q, apps) { if (q.isBlank()) emptyList() else fuzzy(apps, q).take(3) }
     val mono = FontFamily.Monospace
+    val is24 = remember { android.text.format.DateFormat.is24HourFormat(ctx) }
+    val clockPattern = if (is24) "HH:mm" else "h:mm"
 
     Column(
         Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = 20.dp, vertical = 8.dp)
     ) {
         GlitchText("M A T R I X", 16.sp, c, glitch)
         Spacer(Modifier.height(4.dp))
-        Row(verticalAlignment = Alignment.Bottom) {
-            GlitchText(now.format(DateTimeFormatter.ofPattern("HH:mm")), 68.sp, c, glitch)
+        Row(
+            Modifier.clickable {
+                try {
+                    ctx.startActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (_: Exception) {}
+            },
+            verticalAlignment = Alignment.Bottom
+        ) {
+            GlitchText(now.format(DateTimeFormatter.ofPattern(clockPattern)), 68.sp, c, glitch)
             Spacer(Modifier.width(6.dp))
             BasicText(
                 now.format(DateTimeFormatter.ofPattern("ss")),
@@ -545,7 +651,10 @@ fun HomeScreen(apps: List<AppEntry>, skin: Skin, onSkin: (Skin) -> Unit, onOpenD
         )
         Spacer(Modifier.height(10.dp))
         val hs = TextStyle(color = c.copy(alpha = 0.85f), fontFamily = mono, fontSize = 11.sp)
-        BasicText("BAT [" + bar(hud.bat) + "] " + hud.bat + "%", style = hs)
+        BasicText(
+            "BAT [" + bar(hud.bat) + "] " + hud.bat + "%" + (if (hud.charging) "  CHARGING" else ""),
+            style = hs
+        )
         BasicText("RAM [" + bar(hud.ram) + "] " + hud.ram + "%", style = hs)
         BasicText("DSK [" + bar(hud.disk) + "] " + hud.disk + "%", style = hs)
 
@@ -565,9 +674,9 @@ fun HomeScreen(apps: List<AppEntry>, skin: Skin, onSkin: (Skin) -> Unit, onOpenD
         }
         Spacer(Modifier.height(10.dp))
 
-        apps.take(8).chunked(4).forEach { row ->
+        pinned.take(8).chunked(4).forEach { row ->
             Row(Modifier.fillMaxWidth()) {
-                row.forEach { a -> AppTile(a, c, Modifier.weight(1f)) { launchApp(ctx, it.pkg) } }
+                row.forEach { a -> AppTile(a, c, Modifier.weight(1f), onMenu) { launchApp(ctx, it.pkg) } }
                 repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
@@ -616,7 +725,13 @@ fun TermField(value: String, onValue: (String) -> Unit, prompt: String, color: C
 }
 
 @Composable
-fun AppTile(app: AppEntry, color: Color, modifier: Modifier, onOpen: (AppEntry) -> Unit) {
+fun AppTile(
+    app: AppEntry,
+    color: Color,
+    modifier: Modifier,
+    onLong: (AppEntry) -> Unit,
+    onOpen: (AppEntry) -> Unit
+) {
     val haptic = LocalHapticFeedback.current
     val bmp = remember(app.pkg) { app.icon.toBitmap(96, 96).asImageBitmap() }
     val filter = remember(color) {
@@ -634,7 +749,18 @@ fun AppTile(app: AppEntry, color: Color, modifier: Modifier, onOpen: (AppEntry) 
     Column(
         modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onOpen(app) }
+            .pointerInput(app.pkg) {
+                detectTapGestures(
+                    onTap = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onOpen(app)
+                    },
+                    onLongPress = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLong(app)
+                    }
+                )
+            }
             .padding(6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -657,10 +783,55 @@ fun AppTile(app: AppEntry, color: Color, modifier: Modifier, onOpen: (AppEntry) 
     }
 }
 
+// ───────────────────────── App menu (long-press) ─────────────────────────
+
+@Composable
+fun AppMenu(
+    app: AppEntry,
+    pinned: Boolean,
+    color: Color,
+    onPin: () -> Unit,
+    onInfo: () -> Unit,
+    onUninstall: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Box(
+        Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { onDismiss() },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            Modifier.padding(32.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF050505))
+                .border(1.dp, color, RoundedCornerShape(14.dp))
+                .clickable { }
+                .padding(16.dp)
+        ) {
+            BasicText(
+                app.label.uppercase(),
+                style = TextStyle(color = color, fontFamily = FontFamily.Monospace, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            )
+            Spacer(Modifier.height(10.dp))
+            MenuRow(if (pinned) "> unpin from home" else "> pin to home", color, onPin)
+            MenuRow("> app info", color, onInfo)
+            MenuRow("> uninstall", Color(0xFFFF5252), onUninstall)
+        }
+    }
+}
+
+@Composable
+fun MenuRow(label: String, color: Color, onClick: () -> Unit) {
+    BasicText(
+        label,
+        style = TextStyle(color = color, fontFamily = FontFamily.Monospace, fontSize = 14.sp),
+        modifier = Modifier.fillMaxWidth().clickable { onClick() }.padding(vertical = 10.dp)
+    )
+}
+
 // ───────────────────────── Drawer ─────────────────────────
 
 @Composable
-fun Drawer(apps: List<AppEntry>, skin: Skin, onClose: () -> Unit) {
+fun Drawer(apps: List<AppEntry>, skin: Skin, onMenu: (AppEntry) -> Unit, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val c = skin.color
     var q by remember { mutableStateOf("") }
@@ -694,7 +865,7 @@ fun Drawer(apps: List<AppEntry>, skin: Skin, onClose: () -> Unit) {
             contentPadding = PaddingValues(bottom = 24.dp)
         ) {
             items(list, key = { it.pkg }) { a ->
-                AppTile(a, c, Modifier) { launchApp(ctx, it.pkg) }
+                AppTile(a, c, Modifier, onMenu) { launchApp(ctx, it.pkg) }
             }
         }
     }
